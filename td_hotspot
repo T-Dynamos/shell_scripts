@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""
+td_hotspot - Simultaneous Wi-Fi + Hotspot (STA+AP) manager using virtual AP interface.
+Part of T-Dynamos shell_scripts.
+"""
+
+import os
+import re
+import sys
+import json
+import time
+import shutil
+import getpass
+import argparse
+import subprocess
+from pathlib import Path
+
+# Resolve shared data directory and insert into sys.path
+_DATA_DIR = Path(__file__).resolve().parent / "td_script_data"
+if not _DATA_DIR.is_dir():
+    _DATA_DIR = Path.home() / ".local" / "bin" / "td_script_data"
+if str(_DATA_DIR) not in sys.path:
+    sys.path.insert(0, str(_DATA_DIR))
+
+from common import Colors, supports_color
+
+DEFAULT_SSID = "lumbr"
+DEFAULT_AP_IF = "ap0"
+DEFAULT_BAND = "bg"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Configure command-line argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="td_hotspot",
+        description=(
+            "Manage a virtual AP Wi-Fi hotspot alongside an active Wi-Fi connection. "
+            "Verifies hardware STA+AP concurrency support before starting."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  %(prog)s check
+  %(prog)s on
+  %(prog)s on -s lumbr -b bg
+  %(prog)s status --json
+  %(prog)s toggle
+  %(prog)s off
+
+Password handling:
+  Passwords are never hardcoded. Provide a password via:
+    1. -p / --password
+    2. TD_HOTSPOT_PASSWORD environment variable
+    3. Interactive hidden prompt (when running in a terminal)
+""",
+    )
+
+    parser.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=["on", "start", "off", "stop", "status", "toggle", "check"],
+        help="Action to perform (default: status).",
+    )
+    parser.add_argument(
+        "-s",
+        "--ssid",
+        default=DEFAULT_SSID,
+        help=f"Hotspot Wi-Fi name / SSID (default: {DEFAULT_SSID}).",
+    )
+    parser.add_argument(
+        "-p",
+        "--password",
+        default=None,
+        help="Hotspot WPA2 password (min 8 chars). Prefer TD_HOTSPOT_PASSWORD or interactive prompt.",
+    )
+    parser.add_argument(
+        "-i",
+        "--iface",
+        default=None,
+        help="Primary Wi-Fi STA interface (default: auto-detect, preferring wlan0).",
+    )
+    parser.add_argument(
+        "--ap-iface",
+        default=DEFAULT_AP_IF,
+        help=f"Virtual AP interface name (default: {DEFAULT_AP_IF}).",
+    )
+    parser.add_argument(
+        "--con-name",
+        default=None,
+        help="NetworkManager connection profile name (default: <ssid>-hotspot).",
+    )
+    parser.add_argument(
+        "-b",
+        "--band",
+        choices=["bg", "a"],
+        default=DEFAULT_BAND,
+        help=f"Wi-Fi frequency band: 'bg' (2.4 GHz) or 'a' (5 GHz) (default: {DEFAULT_BAND}).",
+    )
+    parser.add_argument(
+        "-j",
+        "--json",
+        action="store_true",
+        help="Format status or check output as JSON.",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI terminal colors.",
+    )
+
+    return parser
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    root: bool = False,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run a system command, escalating with sudo when root=True and not EUID 0."""
+    full_cmd = (["sudo"] + cmd) if (root and os.geteuid() != 0) else cmd
+    return subprocess.run(full_cmd, capture_output=True, text=True, check=check)
+
+
+def require_tools(tools: list[str]) -> None:
+    """Ensure required external binaries exist in PATH."""
+    missing = [t for t in tools if shutil.which(t) is None]
+    if missing:
+        raise RuntimeError(f"Required tool(s) not found in PATH: {', '.join(missing)}")
+
+
+def iface_exists(iface: str) -> bool:
+    """Return True if a network interface exists in sysfs."""
+    return Path(f"/sys/class/net/{iface}").exists()
+
+
+def detect_sta_iface(preferred: str | None = None) -> str:
+    """Resolve the Wi-Fi STA interface, preferring wlan0 if available."""
+    if preferred:
+        if not iface_exists(preferred):
+            raise RuntimeError(f"Wi-Fi interface '{preferred}' not found.")
+        return preferred
+
+    if iface_exists("wlan0"):
+        return "wlan0"
+
+    net_dir = Path("/sys/class/net")
+    if net_dir.is_dir():
+        for entry in sorted(net_dir.iterdir()):
+            if (entry / "wireless").is_dir():
+                return entry.name
+
+    raise RuntimeError("No wireless interface found.")
+
+
+def get_phy_name(iface: str) -> str:
+    """Return the cfg80211 phy name (e.g. phy0) for a wireless interface."""
+    phy_file = Path(f"/sys/class/net/{iface}/phy80211/name")
+    if not phy_file.is_file():
+        raise RuntimeError(f"Could not determine phy80211 device for '{iface}'.")
+    return phy_file.read_text(encoding="utf-8").strip()
+
+
+def get_sta_freq_mhz(iface: str) -> int | None:
+    """Return current operating frequency in MHz for iface if active, else None."""
+    res = run_cmd(["iw", "dev", iface, "info"], check=False)
+    if res.returncode != 0:
+        return None
+    m = re.search(r"channel\s+\d+\s+\((\d+)\s+MHz\)", res.stdout)
+    return int(m.group(1)) if m else None
+
+
+def parse_iw_phy_info(phy_output: str) -> tuple[set[str], list[str]]:
+    """Extract supported interface modes and valid interface combination blocks."""
+    modes: set[str] = set()
+    combos: list[str] = []
+
+    in_modes = False
+    in_combos = False
+    current_combo: list[str] = []
+
+    for line in phy_output.splitlines():
+        stripped = line.strip()
+
+        if re.match(r"^\tSupported interface modes:\s*$", line):
+            in_modes = True
+            in_combos = False
+            continue
+        if re.match(r"^\tvalid interface combinations:\s*$", line):
+            in_combos = True
+            in_modes = False
+            continue
+
+        # Any single-tab header ends the current section
+        if re.match(r"^\t[^\t]", line):
+            in_modes = False
+            if in_combos and current_combo:
+                combos.append(" ".join(current_combo))
+                current_combo = []
+            in_combos = False
+            continue
+
+        if in_modes and stripped.startswith("* "):
+            modes.add(stripped[2:].strip())
+        elif in_combos:
+            if stripped.startswith("* "):
+                if current_combo:
+                    combos.append(" ".join(current_combo))
+                current_combo = [stripped[2:].strip()]
+            elif stripped and current_combo:
+                current_combo.append(stripped)
+
+    if current_combo:
+        combos.append(" ".join(current_combo))
+
+    return modes, combos
+
+
+def combo_supports_sta_ap(combo: str) -> tuple[bool, int]:
+    """Check if a combination string allows simultaneous managed + AP and return max channels."""
+    groups = re.findall(r"#\{\s*([^}]+)\s*\}\s*<=\s*(\d+)", combo)
+    managed_limit = 0
+    ap_limit = 0
+    shared_limit = 0
+
+    for modes_str, limit_str in groups:
+        limit = int(limit_str)
+        group_modes = {m.strip() for m in modes_str.split(",")}
+        has_managed = "managed" in group_modes
+        has_ap = "AP" in group_modes
+        if has_managed and has_ap:
+            shared_limit = max(shared_limit, limit)
+        elif has_managed:
+            managed_limit = max(managed_limit, limit)
+        elif has_ap:
+            ap_limit = max(ap_limit, limit)
+
+    sta_ap_ok = (managed_limit >= 1 and ap_limit >= 1) or (shared_limit >= 2)
+
+    total_match = re.search(r"\btotal\s*<=\s*(\d+)", combo)
+    if total_match and int(total_match.group(1)) < 2:
+        sta_ap_ok = False
+
+    chan_match = re.search(r"#channels\s*<=\s*(\d+)", combo)
+    max_channels = int(chan_match.group(1)) if chan_match else 1
+
+    return sta_ap_ok, max_channels
+
+
+def check_hotspot_with_wifi_support(sta_if: str, band: str = DEFAULT_BAND) -> dict:
+    """Verify whether the Wi-Fi adapter supports simultaneous hotspot (AP) + Wi-Fi (STA)."""
+    require_tools(["iw", "nmcli", "ip"])
+    phy = get_phy_name(sta_if)
+    res = run_cmd(["iw", "phy", phy, "info"], check=True)
+    modes, combos = parse_iw_phy_info(res.stdout)
+
+    has_ap_mode = "AP" in modes
+    has_managed_mode = "managed" in modes
+
+    sta_ap_combos: list[dict] = []
+    max_channels = 0
+    for combo in combos:
+        ok, chans = combo_supports_sta_ap(combo)
+        if ok:
+            sta_ap_combos.append({"combination": combo, "max_channels": chans})
+            max_channels = max(max_channels, chans)
+
+    sta_freq = get_sta_freq_mhz(sta_if)
+    sta_band = None
+    if sta_freq is not None:
+        sta_band = "bg" if sta_freq < 3000 else "a"
+
+    band_compatible = True
+    reason = ""
+
+    if not has_managed_mode:
+        band_compatible = False
+        reason = f"Phy '{phy}' does not support managed (Wi-Fi client) mode."
+    elif not has_ap_mode:
+        band_compatible = False
+        reason = f"Phy '{phy}' does not support AP (hotspot) mode."
+    elif not sta_ap_combos:
+        band_compatible = False
+        reason = (
+            f"Phy '{phy}' does not advertise a valid interface combination "
+            "for simultaneous managed (Wi-Fi) + AP (hotspot) operation."
+        )
+    elif sta_band is not None and sta_band != band and max_channels < 2:
+        band_compatible = False
+        reason = (
+            f"'{sta_if}' is connected on band '{sta_band}' ({sta_freq} MHz), "
+            f"requested hotspot band is '{band}', and '{phy}' only supports "
+            f"#channels <= {max_channels} for STA+AP."
+        )
+
+    supported = has_managed_mode and has_ap_mode and bool(sta_ap_combos) and band_compatible
+    if supported and not reason:
+        reason = (
+            f"Phy '{phy}' supports simultaneous Wi-Fi + Hotspot "
+            f"(max_channels={max_channels})."
+        )
+
+    return {
+        "supported": supported,
+        "sta_iface": sta_if,
+        "phy": phy,
+        "ap_mode_supported": has_ap_mode,
+        "managed_mode_supported": has_managed_mode,
+        "simultaneous_sta_ap": bool(sta_ap_combos),
+        "max_channels": max_channels,
+        "sta_freq_mhz": sta_freq,
+        "sta_band": sta_band,
+        "requested_band": band,
+        "reason": reason,
+    }
+
+
+def derive_ap_mac(sta_if: str) -> str:
+    """Derive a locally administered unicast MAC address from the STA interface."""
+    addr_file = Path(f"/sys/class/net/{sta_if}/address")
+    sta_mac = addr_file.read_text(encoding="utf-8").strip()
+    first_byte_str, rest = sta_mac.split(":", 1)
+    first_byte = int(first_byte_str, 16)
+    new_first = (first_byte | 0x02) & 0xFE
+    if new_first == first_byte:
+        new_first ^= 0x04
+    return f"{new_first:02x}:{rest}"
+
+
+def is_con_active(con_name: str) -> bool:
+    """Return True if the NetworkManager connection profile is currently active."""
+    res = run_cmd(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"], check=False)
+    if res.returncode != 0:
+        return False
+    return con_name in res.stdout.splitlines()
+
+
+def con_exists(con_name: str) -> bool:
+    """Return True if a NetworkManager connection profile exists."""
+    res = run_cmd(["nmcli", "-t", "-f", "NAME", "connection", "show"], check=False)
+    if res.returncode != 0:
+        return False
+    return con_name in res.stdout.splitlines()
+
+
+def resolve_password(cli_password: str | None) -> str:
+    """Obtain hotspot password from CLI, TD_HOTSPOT_PASSWORD env var, or interactive prompt."""
+    password = cli_password
+    if password is None:
+        password = os.environ.get("TD_HOTSPOT_PASSWORD")
+
+    if password is None:
+        if not sys.stdin.isatty():
+            raise RuntimeError(
+                "No password provided. Pass --password, set TD_HOTSPOT_PASSWORD, "
+                "or run interactively."
+            )
+        password = getpass.getpass("Hotspot password (min 8 chars): ")
+
+    if len(password) < 8:
+        raise ValueError("Hotspot password must be at least 8 characters long.")
+
+    return password
+
+
+def hotspot_on(
+    sta_if: str,
+    ap_if: str,
+    con_name: str,
+    ssid: str,
+    band: str,
+    password: str | None,
+) -> int:
+    """Verify STA+AP support, create virtual AP interface if needed, and start hotspot."""
+    support = check_hotspot_with_wifi_support(sta_if, band=band)
+    if not support["supported"]:
+        sys.stderr.write(f"Error: Hotspot with Wi-Fi is not supported: {support['reason']}\n")
+        return 1
+
+    if is_con_active(con_name):
+        print(f"Hotspot '{ssid}' ({con_name}) is already active on {ap_if}.")
+        return 0
+
+    resolved_pass = resolve_password(password)
+
+    created_ap_if = False
+    if not iface_exists(ap_if):
+        ap_mac = derive_ap_mac(sta_if)
+        print(f"Creating virtual AP interface {ap_if} ({ap_mac}) from {sta_if}...")
+        run_cmd(["iw", "dev", sta_if, "interface", "add", ap_if, "type", "__ap"], root=True)
+        created_ap_if = True
+        run_cmd(["ip", "link", "set", "dev", ap_if, "address", ap_mac], root=True)
+
+    # Wait for NetworkManager to register the virtual interface
+    detected = False
+    for _ in range(20):
+        res = run_cmd(["nmcli", "-t", "-f", "DEVICE", "dev", "status"], check=False)
+        if ap_if in res.stdout.splitlines():
+            detected = True
+            break
+        time.sleep(0.25)
+
+    if not detected:
+        if created_ap_if and iface_exists(ap_if):
+            run_cmd(["iw", "dev", ap_if, "del"], root=True, check=False)
+        raise RuntimeError(f"NetworkManager did not detect '{ap_if}'.")
+
+    if con_exists(con_name):
+        run_cmd(["nmcli", "connection", "delete", con_name], check=False)
+
+    print(f"Starting hotspot '{ssid}' (band={band}) on {ap_if}...")
+    try:
+        run_cmd(
+            [
+                "nmcli",
+                "device",
+                "wifi",
+                "hotspot",
+                "ifname",
+                ap_if,
+                "con-name",
+                con_name,
+                "ssid",
+                ssid,
+                "band",
+                band,
+                "password",
+                resolved_pass,
+            ],
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        if created_ap_if and iface_exists(ap_if):
+            run_cmd(["ip", "link", "set", "dev", ap_if, "down"], root=True, check=False)
+            run_cmd(["iw", "dev", ap_if, "del"], root=True, check=False)
+        err_msg = exc.stderr.strip() or exc.stdout.strip() or str(exc)
+        raise RuntimeError(f"Failed to start hotspot: {err_msg}") from exc
+
+    run_cmd(["nmcli", "connection", "modify", con_name, "connection.autoconnect", "no"], check=False)
+    print(f"Hotspot '{ssid}' is ON.")
+    return 0
+
+
+def hotspot_off(ap_if: str, con_name: str, ssid: str) -> int:
+    """Stop hotspot connection and remove virtual AP interface."""
+    require_tools(["iw", "nmcli", "ip"])
+
+    if is_con_active(con_name):
+        print(f"Stopping hotspot '{ssid}' ({con_name})...")
+        run_cmd(["nmcli", "connection", "down", con_name], check=True)
+
+    if con_exists(con_name):
+        run_cmd(["nmcli", "connection", "delete", con_name], check=False)
+
+    if iface_exists(ap_if):
+        print(f"Removing virtual interface {ap_if}...")
+        run_cmd(["ip", "link", "set", "dev", ap_if, "down"], root=True, check=False)
+        run_cmd(["iw", "dev", ap_if, "del"], root=True, check=True)
+
+    print(f"Hotspot '{ssid}' is OFF.")
+    return 0
+
+
+def hotspot_status(
+    sta_if: str,
+    ap_if: str,
+    con_name: str,
+    ssid: str,
+    band: str,
+    *,
+    as_json: bool = False,
+    use_color: bool = True,
+) -> int:
+    """Display hotspot state, interface status, and STA+AP support."""
+    active = is_con_active(con_name)
+    ap_present = iface_exists(ap_if)
+    support = check_hotspot_with_wifi_support(sta_if, band=band)
+
+    if as_json:
+        payload = {
+            "active": active,
+            "ssid": ssid,
+            "con_name": con_name,
+            "sta_iface": sta_if,
+            "ap_iface": ap_if,
+            "ap_iface_exists": ap_present,
+            "support": support,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    green = Colors.BOLD_GREEN if use_color else ""
+    red = Colors.BOLD_RED if use_color else ""
+    bold = Colors.BOLD if use_color else ""
+    dim = Colors.DIM if use_color else ""
+    reset = Colors.RESET if use_color else ""
+
+    state_str = f"{green}ON ({ap_if}){reset}" if active else f"{red}OFF{reset}"
+    sup_str = f"{green}YES{reset}" if support["supported"] else f"{red}NO{reset}"
+
+    print(f"{bold}Hotspot '{ssid}':{reset} {state_str}")
+    print(f"{bold}Wi-Fi + Hotspot Supported:{reset} {sup_str} {dim}({support['reason']}){reset}")
+
+    res = run_cmd(["nmcli", "dev", "status"], check=False)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            if re.match(rf"^(DEVICE|{re.escape(sta_if)}|{re.escape(ap_if)})\b", line):
+                print(line)
+
+    return 0
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    use_color = supports_color(args.no_color)
+
+    con_name = args.con_name or f"{args.ssid}-hotspot"
+
+    try:
+        if args.action in ("off", "stop"):
+            return hotspot_off(args.ap_iface, con_name, args.ssid)
+
+        sta_if = detect_sta_iface(args.iface)
+
+        if args.action == "check":
+            support = check_hotspot_with_wifi_support(sta_if, band=args.band)
+            if args.json:
+                print(json.dumps(support, indent=2))
+            else:
+                green = Colors.BOLD_GREEN if use_color else ""
+                red = Colors.BOLD_RED if use_color else ""
+                bold = Colors.BOLD if use_color else ""
+                reset = Colors.RESET if use_color else ""
+                tag = f"{green}SUPPORTED{reset}" if support["supported"] else f"{red}NOT SUPPORTED{reset}"
+                print(f"{bold}Wi-Fi + Hotspot ({sta_if} / {support['phy']}):{reset} {tag}")
+                print(support["reason"])
+            return 0 if support["supported"] else 1
+
+        if args.action == "status":
+            return hotspot_status(
+                sta_if,
+                args.ap_iface,
+                con_name,
+                args.ssid,
+                args.band,
+                as_json=args.json,
+                use_color=use_color,
+            )
+
+        if args.action in ("on", "start"):
+            return hotspot_on(
+                sta_if,
+                args.ap_iface,
+                con_name,
+                args.ssid,
+                args.band,
+                args.password,
+            )
+
+        if args.action == "toggle":
+            if is_con_active(con_name):
+                return hotspot_off(args.ap_iface, con_name, args.ssid)
+            return hotspot_on(
+                sta_if,
+                args.ap_iface,
+                con_name,
+                args.ssid,
+                args.band,
+                args.password,
+            )
+
+    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        err = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        sys.stderr.write(f"Error: {err}\n")
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

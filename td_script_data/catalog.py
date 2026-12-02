@@ -47,17 +47,17 @@ SCRIPTS = {
         "example": "td_exif_summary -r /path/to/photos",
         "category": "Photography & Media",
     },
-    "td_astro_stack": {
-        "title": "Astrophotography RAW & Image Stacker",
-        "summary": "Stack photos with sub-pixel star alignment (Astroalign / Homography) and ISO normalization to reduce noise.",
-        "example": "td_astro_stack -s 32s --crop --preview",
-        "category": "Photography & Media",
-    },
     "td_template": {
         "title": "Starter Skeleton Template",
         "summary": "Starter template with argparse, colors, JSON output, and error handling for creating new td_* scripts.",
         "example": "td_template 'hello world' --json",
         "category": "Meta & Template",
+    },
+    "td_hotspot": {
+        "title": "Simultaneous Wi-Fi + Hotspot Manager",
+        "summary": "Verify hardware STA+AP concurrency support and manage a virtual AP hotspot (default SSID: lumbr) alongside Wi-Fi.",
+        "example": "td_hotspot on",
+        "category": "System & Networking",
     },
 }
 

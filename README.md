@@ -14,11 +14,9 @@ The scripts require Python 3 and a few desktop tools depending on the utility:
 | `python-matplotlib` | Standalone LaTeX math engine and PNG rendering | `td_math2img` |
 | `wl-clipboard` (`wl-copy`) | Copying images and text to Wayland clipboard | `td_math2img` |
 | `swayimg` | Wayland-native image viewer | `td_math2img` (optional, for viewing) |
-| `exiftool` / `python-pillow` | Photographic EXIF extraction (supports RAW, DNG, NEF, JPG) | `td_exif_summary`, `td_astro_stack` (recommended: `exiftool`) |
-| `python-rich` | Rich terminal tables, rounded borders, and dashboard cards | `td_exif_summary`, `td_astro_stack` (optional, recommended) |
-| `python-numpy` | Vectorized numerical processing & matrix transformations | `td_astro_stack` |
-| `python-opencv` | SIFT star feature detection, RANSAC alignment & 16-bit TIFF I/O | `td_astro_stack` |
-| `python-rawpy` | LibRaw 16-bit linear sensor demosaicing (DNG, CR2, NEF, ARW) | `td_astro_stack` (for camera RAW files) |
+| `exiftool` / `python-pillow` | Photographic EXIF extraction (supports RAW, DNG, NEF, JPG) | `td_exif_summary` (recommended: `exiftool`) |
+| `python-rich` | Rich terminal tables, rounded borders, and dashboard cards | `td_exif_summary` (optional, recommended) |
+| `iw`, `networkmanager`, `iproute2` | Virtual AP interface creation and hotspot management | `td_hotspot` |
 | `/sys/class/power_supply/` | Linux kernel battery sysfs interface | `td_battery_info`, `td_battery_watch` |
 
 ### One-line prerequisite installation
@@ -565,79 +563,28 @@ td_exif_summary -j | jq '.summary.iso_distribution'
 
 ---
 
-### 8. `td_astro_stack`
+### 8. `td_hotspot`
 
-Astrophotography RAW & Image Stacker with sub-pixel star alignment (Astroalign asterism matching + Homography / Affine / Rigid), ISO exposure normalization, Lanczos-4 sinc interpolation, and ultra-low RAM disk-buffered streaming (`np.memmap`).
+Manage a virtual AP Wi-Fi hotspot alongside an active Wi-Fi connection (`STA+AP`). Verifies hardware concurrency support via `iw` (`Supported interface modes` and `valid interface combinations`) before creating the virtual interface or starting the hotspot.
 
-Designed for astrophotographers who take tripod or tracker sequences across identical shutter speeds and varying ISO levels to capture the night sky. Automatically groups photos by shutter speed, aligns celestial drift with sub-pixel precision (< 0.3 px residual error), normalizes exposure gain so that pristine low-noise shadow data from lower ISOs blends seamlessly into the high-ISO baseline, and stacks frames using chunked sigma-clipping outlier rejection to eliminate satellite trails, aircraft, hot pixels, and cosmic rays.
-
-Outputs a **16-bit linear master TIFF** (ideal for post-processing in Siril, PixInsight, RawTherapee, Photoshop, or GIMP) and an **auto-stretched 8-bit preview PNG** using Midtone Transfer Function (MTF) or Arcsinh stretching.
-
-#### Key Features
-
-- **Smart Shutter Speed Grouping**: Scans a folder or file list and automatically groups exposures by shutter speed (e.g. `32s`, `10s`, `1/4s`), defaulting to the largest group if `--shutter` is omitted.
-- **Maximum Detail ISO Normalization**: Automatically chooses the **highest ISO frame** as the reference baseline (e.g. ISO 3200) to expose deep shadow details, Milky Way dust lanes, and faint stars. All lower ISO frames are scaled up linearly ($gain = ISO_{ref} / ISO_{i}$), boosting shadow data from clean low-ISO frames without introducing amplifier noise.
-- **Sub-Pixel Precision Alignment**:
-  - **Astroalign Pattern Matching**: Detects true stellar point sources (PSF) and matches asterism triangles invariant to scale and rotation.
-  - **8-DOF Projective Homography (`--align homography`)**: Compensates for wide-angle lens gnomonic distortion and celestial sphere curvature across planar sensors, reducing residual alignment error from ~1.0 px down to < 0.25 px.
-  - **Lanczos-4 Sinc Warping (`--interp lanczos`)**: 8-lobe windowed sinc filter preserves pinpoint high-frequency star cores and increases resolved faint stars by up to 80% without interpolation softening or ghost "comet" tails.
-  - **Sub-Pixel Residual Error Metric**: Calculates and reports real-time residual reprojection error ($\pm \text{px}$) for each aligned frame.
-- **Ultra-Low RAM Architecture**: Writes warped frames directly to disk memory-mapped scratch buffers (`np.memmap`) and processes row chunks (default: 256 rows). Peak RAM usage remains minimal (< 150 MB) even when stacking dozens or hundreds of high-resolution RAW frames. All temporary files are automatically cleaned up on completion.
-- **Outlier Rejection**: Configurable sigma-clipping ($\kappa = 3.5$), median, or mean stacking to remove satellite streaks, airplanes, meteors, and cosmic ray hits.
-- **Auto-Cropping (`--crop`)**: Automatically calculates the overlapping bounding box where all frames intersect and crops non-overlapping borders.
-- **Auto-Stretch Preview & Viewer Integration**: Generates an 8-bit preview PNG stretched using PixInsight's standard Midtone Transfer Function (MTF) or Arcsinh stretch, and opens it directly in `swayimg` via `-p` / `--preview`.
-
-#### Usage Examples
+- **Default SSID**: `lumbr` (override with `-s` / `--ssid`)
+- **Password handling**: Never hardcoded; supply via `-p` / `--password`, `TD_HOTSPOT_PASSWORD`, or interactive hidden prompt.
 
 ```bash
-# Auto-detect largest shutter group in directory and stack with homography & Lanczos-4
-td_astro_stack /path/to/raws/
+# Check if your Wi-Fi adapter supports simultaneous Wi-Fi + Hotspot
+td_hotspot check
 
-# Stack photos taken specifically at 32 seconds exposure
-td_astro_stack -s 32s /path/to/raws/
+# Start hotspot (prompts for password if not set via -p or TD_HOTSPOT_PASSWORD)
+td_hotspot on
 
-# Fast half-size preview stack, auto-crop borders, and preview in swayimg
-td_astro_stack -s 32s --fast --crop --preview
+# Show status / JSON output
+td_hotspot status
+td_hotspot status --json
 
-# Use median stacking with custom output file
-td_astro_stack -s 32s -m median -o master_milkyway.tif
-
-# Dry run inspection of shutter speed groups and ISO range
-td_astro_stack /path/to/raws/ --dry-run
-
-# Output full alignment metrics and residual errors in JSON
-td_astro_stack -s 32s -j | jq '.frames[] | {filename, residual_error_px}'
+# Toggle or stop hotspot
+td_hotspot toggle
+td_hotspot off
 ```
-
-#### Options Reference
-
-| Option | Description |
-|---|---|
-| `PATH` | Input directory, image file paths, or glob pattern (default: `.`). |
-| `-s, --shutter SEC` | Target shutter speed to stack (e.g. `32s`, `32`, `10s`, `1/4s`). Auto-selects largest group if omitted. |
-| `--ref INDEX_OR_NAME` | Reference frame (1-based index or filename). Default: auto-selects via `--ref-mode`. |
-| `--ref-mode MODE` | Reference frame selection strategy: `highest` (default: highest ISO reveals maximum shadow detail & dynamic range), `median`, or `lowest`. |
-| `--align MODE` | Transform mode: `homography` (8-DOF projective matrix compensating for lens perspective tilt and wide-angle curvature, default), `affine` (6-DOF anisotropic scaling and shear), `rigid` (4-DOF Euclidean rotation + translation), or `none`. |
-| `--interp INTERP` | Sub-pixel warping interpolation: `lanczos` (8-lobe sinc filter preserving pinpoint star peaks, default), `cubic`, or `linear`. |
-| `--chain, --sequential` | Enable sequential adjacent-frame registration chain (recommended for long-duration sequences where stars drift significantly across the sky). |
-| `--align-target TARGET` | Feature registration focus: `stars` (default: isolates sky stars for maximum Milky Way sharpness & contrast), `ground` (aligns stationary monastery/terrain), or `full`. |
-| `--sky-ratio FLOAT` | Vertical fraction of image from top containing sky (default: `0.50` for landscapes with horizon; use `1.0` for deep sky). |
-| `--no-iso-gain` | Disable automatic ISO exposure gain scaling. |
-| `-m, --method METHOD` | Stacking method: `sigma-clip` (default, rejects satellite trails & hot pixels), `median`, or `mean`. |
-| `-k, --kappa NUM` | Sigma-clipping threshold multiplier $\kappa$ (default: `3.5`). |
-| `--crop` | Auto-crop output to the intersection bounding box where all frames overlap. |
-| `--fast, --half-size` | Half-size processing mode for ultra-fast stacking and test previews. |
-| `--chunk-size ROWS` | Row chunk size during stacking to constrain RAM usage (default: `256` rows). |
-| `--temp-dir DIR` | Custom directory for disk scratch buffers / memmap files (default: system `/tmp`). |
-| `-o, --output FILE` | Output 16-bit master TIFF filename (default: `stack_<shutter>_<N>frames.tif`). |
-| `--stretch ALGO` | Auto-stretch algorithm for 8-bit preview PNG: `mtf` (default), `asinh`, `linear`, or `none`. |
-| `--target-bg FLOAT` | Target sky background brightness for MTF stretch (default: `0.15`). |
-| `--shadow-clip FLOAT` | Shadow clipping factor for sky background neutralization (default: `0.75`). Higher = darker sky. |
-| `--no-contrast-boost` | Disable S-curve contrast boost in preview image. |
-| `-p, -v, --preview` | Automatically open stretched preview in `swayimg` or default image viewer. |
-| `--dry-run` | Scan and display shutter speed groups and alignment plan without processing. |
-| `-j, --json` | Output results and alignment metrics in JSON format. |
-| `-q, --quiet` | Suppress progress output and non-essential logs. |
 
 ---
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 td_script_data.exif - Shared photographic EXIF extraction and formatting utilities.
-Used by td_astro_stack and td_exif_summary.
+Used by td_exif_summary.
 """
 
 import os

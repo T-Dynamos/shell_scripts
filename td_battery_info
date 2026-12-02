@@ -51,12 +51,21 @@ def get_battery_metrics(bat_dir: Path, factor: float = 80 * 0.998) -> dict:
     capacity_full_val = cf * 1e-3
     capacity_design_val = cfd * 1e-3
 
-    # Estimate CC phase charging current:
-    # Formula: cf (in µAh) * (80 * 0.998) * 1e-8 => Amperes
-    cc_estimate = cf * factor * 1e-8
-
     voltage_uv = read_sysfs_int(bat_dir / "voltage_now")
     voltage_v = (voltage_uv * 1e-6) if voltage_uv is not None else None
+    voltage_design_uv = read_sysfs_int(bat_dir / "voltage_min_design")
+    voltage_design_v = (voltage_design_uv * 1e-6) if voltage_design_uv is not None else None
+
+    # Estimate CC phase charging current:
+    # Formula: charge_full (in µAh) * (80 * 0.998) * 1e-8 => Amperes
+    # When only energy_full (µWh) is exposed, convert to µAh using nominal/current voltage.
+    if unit == "mAh":
+        charge_full_uah = float(cf)
+    else:
+        ref_voltage_v = voltage_design_v or voltage_v
+        charge_full_uah = (cf / ref_voltage_v) if (ref_voltage_v and ref_voltage_v > 0) else None
+
+    cc_estimate = (charge_full_uah * factor * 1e-8) if charge_full_uah is not None else None
 
     status = read_sysfs_str(bat_dir / "status") or "Unknown"
     model = read_sysfs_str(bat_dir / "model_name") or "Unknown"
@@ -72,7 +81,8 @@ def get_battery_metrics(bat_dir: Path, factor: float = 80 * 0.998) -> dict:
         "capacity_design": round(capacity_design_val, 1),
         "capacity_now": round(capacity_now_val, 1) if capacity_now_val is not None else None,
         "unit": unit,
-        "cc_phase_estimate_a": round(cc_estimate, 2),
+        "cc_phase_estimate_a": round(cc_estimate, 2) if cc_estimate is not None else None,
+        "cc_phase_estimate_ma": round(cc_estimate * 1000, 1) if cc_estimate is not None else None,
         "status": status,
         "voltage_v": round(voltage_v, 2) if voltage_v is not None else None,
         "model": model,
@@ -80,6 +90,15 @@ def get_battery_metrics(bat_dir: Path, factor: float = 80 * 0.998) -> dict:
         "technology": tech,
         "cycle_count": cycles,
     }
+
+
+def format_current(amps: float | None) -> str:
+    """Format current in mA (< 1 A) or A (>= 1 A)."""
+    if amps is None:
+        return "N/A"
+    if abs(amps) < 1.0:
+        return f"{amps * 1000:.0f} mA"
+    return f"{amps:.2f} A"
 
 
 def format_health_color(health: float, use_color: bool = True) -> str:
@@ -185,11 +204,12 @@ def main() -> int:
 
     if args.short:
         health_str = format_health_color(metrics["health_percent"], use_color)
+        cc_str = format_current(metrics["cc_phase_estimate_a"])
         print(
             f"{metrics['battery']}: Health {health_str} | "
             f"Capacity {metrics['capacity_full']:.0f}/{metrics['capacity_design']:.0f} {metrics['unit']} | "
             f"Status {metrics['status']} | "
-            f"CC Estimate {metrics['cc_phase_estimate_a']:.2f}A"
+            f"CC Estimate {cc_str}"
         )
         return 0
 
@@ -202,7 +222,7 @@ def main() -> int:
     print(f"{bold}Health           :{reset_color} {format_health_color(metrics['health_percent'], use_color)}")
     print(f"{bold}Capacity         :{reset_color} {metrics['capacity_full']:.0f}/{metrics['capacity_design']:.0f} {metrics['unit']}")
     print(f"{bold}Status           :{reset_color} {metrics['status']}")
-    print(f"{bold}CC phase estimate:{reset_color} {metrics['cc_phase_estimate_a']:.2f}A")
+    print(f"{bold}CC phase estimate:{reset_color} {format_current(metrics['cc_phase_estimate_a'])}")
 
     if args.verbose:
         if metrics["voltage_v"] is not None:
