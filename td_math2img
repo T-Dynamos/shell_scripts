@@ -168,6 +168,97 @@ def normalize_expression(expr: str) -> str:
     return expr
 
 
+def read_clipboard_text() -> str:
+    """Read current text from the Wayland clipboard using wl-paste."""
+    wl_paste_bin = shutil.which("wl-paste")
+    if not wl_paste_bin:
+        raise RuntimeError("'wl-paste' not found in PATH. Install wl-clipboard.")
+
+    res = subprocess.run(
+        [wl_paste_bin, "--no-newline"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RuntimeError("Clipboard is empty or does not contain text.")
+    return res.stdout
+
+
+_FORMULA_PATTERN = re.compile(
+    r"(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$"
+    r"|(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]"
+    r"|(?<!\\)\\\(([\s\S]+?)(?<!\\)\\\)"
+    r"|(?<!\\)\$(?!\$)(?!\s)([^\n$]+?)(?<!\s)(?<!\\)\$"
+)
+
+
+def extract_formulas(text: str) -> list[dict[str, str]]:
+    """Extract unique LaTeX display and inline formulas from text in order of appearance."""
+    # Ignore fenced code blocks so code snippets are not parsed as math
+    cleaned_text = re.sub(r"```[\s\S]*?```", "", text)
+
+    formulas: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    for match in _FORMULA_PATTERN.finditer(cleaned_text):
+        disp_dollar, disp_bracket, inline_paren, inline_dollar = match.groups()
+        if disp_dollar is not None:
+            kind = "display"
+            raw = disp_dollar
+        elif disp_bracket is not None:
+            kind = "display"
+            raw = disp_bracket
+        elif inline_paren is not None:
+            kind = "inline"
+            raw = inline_paren
+        else:
+            kind = "inline"
+            raw = inline_dollar
+
+        expr = normalize_expression(raw)
+        # Collapse internal newlines in multiline display blocks for single-line rendering/table display
+        expr_one_line = " ".join(expr.splitlines()).strip()
+        if not expr_one_line or expr_one_line in seen:
+            continue
+        seen.add(expr_one_line)
+        formulas.append({"kind": kind, "expr": expr_one_line})
+
+    return formulas
+
+
+def display_extracted_formulas(formulas: list[dict[str, str]]) -> None:
+    """Render extracted formulas as a numbered Rich table in the terminal."""
+    try:
+        from rich.console import Console
+        from rich.table import Table
+        from rich import box
+    except ImportError:
+        for idx, item in enumerate(formulas, 1):
+            print(f"[{idx}] ({item['kind']}) {item['expr']}")
+        return
+
+    console = Console()
+    table = Table(
+        title=f"Extracted Formulas ({len(formulas)})",
+        box=box.ROUNDED,
+        show_lines=True,
+        header_style="bold cyan",
+    )
+    table.add_column("#", style="bold yellow", justify="right", no_wrap=True)
+    table.add_column("Type", style="magenta", no_wrap=True)
+    table.add_column("Formula", style="green", overflow="fold")
+
+    for idx, item in enumerate(formulas, 1):
+        table.add_row(str(idx), item["kind"], item["expr"])
+
+    console.print(table)
+    console.print(
+        "[dim]Tip: Copy/render a specific formula with:[/dim] "
+        "[bold]td_math2img -e -i <index>[/bold]"
+    )
+
+
 def render_math_to_image(
     lines: list[str],
     out_path: str,
@@ -390,13 +481,32 @@ def build_parser() -> argparse.ArgumentParser:
   %(prog)s -d -s '\\mathbf{F} = m \\mathbf{a}'
   %(prog)s --save formula.svg '\\lim_{x \\to 0} \\frac{\\sin x}{x} = 1'
   echo '\\alpha^2 + \\beta^2 = \\gamma^2' | %(prog)s --show
+  %(prog)s -e
+  %(prog)s -e -i 2
+  %(prog)s -e /path/to/notes.md
+  %(prog)s -e /path/to/notes.md -i 1 --show
 """,
     )
 
     parser.add_argument(
         "expression",
         nargs="*",
-        help="LaTeX math formula (e.g. '\\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}'). Reads from stdin if omitted or '-'.",
+        help="LaTeX math formula, or text/file path when using --extract. Reads from stdin (or clipboard in --extract mode) if omitted.",
+    )
+
+    # Extract / index options
+    parser.add_argument(
+        "-e",
+        "--extract",
+        action="store_true",
+        help="Auto-extract all LaTeX formulas from clipboard (or given file/text/stdin) and display them.",
+    )
+    parser.add_argument(
+        "-i",
+        "--index",
+        type=int,
+        metavar="N",
+        help="Select and copy/render the N-th (1-based) extracted formula (implies --extract).",
     )
 
     # Output / Save options
@@ -523,17 +633,57 @@ def main() -> int:
     if args.cheatsheet:
         return open_cheatsheet(quiet=args.quiet)
 
-    # Determine input expression
-    raw_input = ""
-    if args.expression and args.expression != ["-"]:
-        raw_input = " ".join(args.expression)
-    else:
-        # Check if input is piped through stdin
-        if not sys.stdin.isatty() or (args.expression and args.expression == ["-"]):
-            raw_input = sys.stdin.read().strip()
+    extract_mode = args.extract or (args.index is not None)
+
+    if extract_mode:
+        # Resolve source text: file path / inline text -> stdin -> clipboard (wl-paste)
+        source_text = ""
+        if args.expression and args.expression != ["-"]:
+            joined = " ".join(args.expression)
+            if len(args.expression) == 1 and os.path.isfile(args.expression[0]):
+                with open(args.expression[0], "r", encoding="utf-8") as f:
+                    source_text = f.read()
+            else:
+                source_text = joined
+        elif not sys.stdin.isatty() or (args.expression and args.expression == ["-"]):
+            source_text = sys.stdin.read()
         else:
-            parser.print_help(sys.stderr)
+            try:
+                source_text = read_clipboard_text()
+            except RuntimeError as e:
+                sys.stderr.write(f"Error: {e}\n")
+                return 1
+
+        formulas = extract_formulas(source_text)
+        if not formulas:
+            sys.stderr.write("Error: No LaTeX formulas found in input.\n")
             return 1
+
+        if args.index is None:
+            display_extracted_formulas(formulas)
+            return 0
+
+        if args.index < 1 or args.index > len(formulas):
+            sys.stderr.write(
+                f"Error: Formula index {args.index} out of range (1..{len(formulas)}).\n"
+            )
+            return 1
+
+        raw_input = formulas[args.index - 1]["expr"]
+        if not args.quiet:
+            print(f"Selected [{args.index}/{len(formulas)}]: {raw_input}")
+    else:
+        # Determine input expression
+        raw_input = ""
+        if args.expression and args.expression != ["-"]:
+            raw_input = " ".join(args.expression)
+        else:
+            # Check if input is piped through stdin
+            if not sys.stdin.isatty() or (args.expression and args.expression == ["-"]):
+                raw_input = sys.stdin.read().strip()
+            else:
+                parser.print_help(sys.stderr)
+                return 1
 
     if not raw_input.strip():
         sys.stderr.write("Error: No math expression provided.\n")
