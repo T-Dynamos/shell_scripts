@@ -461,6 +461,173 @@ def hotspot_off(ap_if: str, con_name: str, ssid: str) -> int:
     return 0
 
 
+def _format_bytes(num_bytes: int | None) -> str:
+    """Format byte count into a human-readable IEC string."""
+    if num_bytes is None:
+        return "-"
+    val = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _format_duration(seconds: int | None) -> str:
+    """Format duration in seconds into a compact human-readable string."""
+    if seconds is None:
+        return "-"
+    mins, secs = divmod(seconds, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours}h {mins}m {secs}s"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def get_ap_details(ap_if: str) -> dict:
+    """Collect active AP interface metadata (channel, frequency, MAC, txpower, IPv4)."""
+    details: dict = {
+        "ssid": None,
+        "mac": None,
+        "channel": None,
+        "freq_mhz": None,
+        "width": None,
+        "txpower": None,
+        "ip4_address": None,
+    }
+
+    iw_res = run_cmd(["iw", "dev", ap_if, "info"], check=False)
+    if iw_res.returncode == 0:
+        for line in iw_res.stdout.splitlines():
+            s = line.strip()
+            if s.startswith("ssid "):
+                details["ssid"] = s[5:].strip()
+            elif s.startswith("addr "):
+                details["mac"] = s[5:].strip().lower()
+            elif s.startswith("txpower "):
+                details["txpower"] = s[8:].strip()
+            elif s.startswith("channel "):
+                m = re.match(
+                    r"channel\s+(\d+)\s+\((\d+)\s+MHz\)(?:,\s*width:\s*([^,]+))?",
+                    s,
+                )
+                if m:
+                    details["channel"] = int(m.group(1))
+                    details["freq_mhz"] = int(m.group(2))
+                    details["width"] = m.group(3).strip() if m.group(3) else None
+
+    nm_res = run_cmd(["nmcli", "-t", "-f", "IP4.ADDRESS", "dev", "show", ap_if], check=False)
+    if nm_res.returncode == 0:
+        for line in nm_res.stdout.splitlines():
+            if ":" in line:
+                _, val = line.split(":", 1)
+                val = val.strip()
+                if val:
+                    details["ip4_address"] = val
+                    break
+
+    return details
+
+
+def get_connected_clients(ap_if: str) -> list[dict]:
+    """Return currently associated hotspot clients with signal, bitrate, traffic, and IP."""
+    neigh_by_mac: dict[str, dict[str, str]] = {}
+    neigh_res = run_cmd(["ip", "neigh", "show", "dev", ap_if], check=False)
+    if neigh_res.returncode == 0:
+        for line in neigh_res.stdout.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            ip_addr = parts[0]
+            if "lladdr" in parts:
+                idx = parts.index("lladdr")
+                if idx + 1 < len(parts):
+                    mac = parts[idx + 1].lower()
+                    state = parts[-1] if parts[-1].isupper() else ""
+                    neigh_by_mac[mac] = {"ip": ip_addr, "state": state}
+
+    leases_by_mac: dict[str, dict[str, str]] = {}
+    lease_path = Path(f"/var/lib/NetworkManager/dnsmasq-{ap_if}.leases")
+    try:
+        if lease_path.is_file():
+            for line in lease_path.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    mac = parts[1].lower()
+                    leases_by_mac[mac] = {
+                        "ip": parts[2],
+                        "hostname": "" if parts[3] == "*" else parts[3],
+                    }
+    except OSError:
+        pass
+
+    clients: list[dict] = []
+    sta_res = run_cmd(["iw", "dev", ap_if, "station", "dump"], check=False)
+    if sta_res.returncode != 0:
+        return clients
+
+    current: dict | None = None
+    for line in sta_res.stdout.splitlines():
+        m = re.match(r"^Station\s+([0-9a-fA-F:]{17})\s+\(on\s+", line.strip())
+        if m:
+            if current is not None:
+                clients.append(current)
+            mac = m.group(1).lower()
+            neigh = neigh_by_mac.get(mac, {})
+            lease = leases_by_mac.get(mac, {})
+            current = {
+                "mac": mac,
+                "ip": neigh.get("ip") or lease.get("ip") or None,
+                "hostname": lease.get("hostname") or None,
+                "neigh_state": neigh.get("state") or None,
+                "signal_dbm": None,
+                "tx_bitrate": None,
+                "rx_bitrate": None,
+                "rx_bytes": None,
+                "tx_bytes": None,
+                "connected_seconds": None,
+                "inactive_ms": None,
+            }
+            continue
+
+        if current is None or ":" not in line:
+            continue
+
+        key, val = line.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+
+        if key == "signal":
+            sig_m = re.search(r"(-?\d+)\s*dBm", val)
+            if sig_m:
+                current["signal_dbm"] = int(sig_m.group(1))
+        elif key == "tx bitrate":
+            current["tx_bitrate"] = val
+        elif key == "rx bitrate":
+            current["rx_bitrate"] = val
+        elif key == "rx bytes":
+            if val.isdigit():
+                current["rx_bytes"] = int(val)
+        elif key == "tx bytes":
+            if val.isdigit():
+                current["tx_bytes"] = int(val)
+        elif key == "connected time":
+            sec_m = re.search(r"(\d+)\s*seconds?", val)
+            if sec_m:
+                current["connected_seconds"] = int(sec_m.group(1))
+        elif key == "inactive time":
+            ms_m = re.search(r"(\d+)\s*ms", val)
+            if ms_m:
+                current["inactive_ms"] = int(ms_m.group(1))
+
+    if current is not None:
+        clients.append(current)
+
+    return clients
+
+
 def hotspot_status(
     sta_if: str,
     ap_if: str,
@@ -471,10 +638,12 @@ def hotspot_status(
     as_json: bool = False,
     use_color: bool = True,
 ) -> int:
-    """Display hotspot state, interface status, and STA+AP support."""
+    """Display hotspot state, interface status, STA+AP support, and connected clients."""
     active = is_con_active(con_name)
     ap_present = iface_exists(ap_if)
     support = check_hotspot_with_wifi_support(sta_if, band=band)
+    ap_info = get_ap_details(ap_if) if (active and ap_present) else None
+    clients = get_connected_clients(ap_if) if (active and ap_present) else []
 
     if as_json:
         payload = {
@@ -484,6 +653,8 @@ def hotspot_status(
             "sta_iface": sta_if,
             "ap_iface": ap_if,
             "ap_iface_exists": ap_present,
+            "ap_info": ap_info,
+            "clients": clients,
             "support": support,
         }
         print(json.dumps(payload, indent=2))
@@ -491,6 +662,7 @@ def hotspot_status(
 
     green = Colors.BOLD_GREEN if use_color else ""
     red = Colors.BOLD_RED if use_color else ""
+    cyan = Colors.BOLD_CYAN if use_color else ""
     bold = Colors.BOLD if use_color else ""
     dim = Colors.DIM if use_color else ""
     reset = Colors.RESET if use_color else ""
@@ -500,6 +672,48 @@ def hotspot_status(
 
     print(f"{bold}Hotspot '{ssid}':{reset} {state_str}")
     print(f"{bold}Wi-Fi + Hotspot Supported:{reset} {sup_str} {dim}({support['reason']}){reset}")
+
+    if active and ap_info:
+        info_parts: list[str] = []
+        if ap_info.get("ip4_address"):
+            info_parts.append(f"IP {ap_info['ip4_address']}")
+        if ap_info.get("channel") is not None:
+            ch = f"Ch {ap_info['channel']} ({ap_info['freq_mhz']} MHz"
+            if ap_info.get("width"):
+                ch += f", {ap_info['width']}"
+            ch += ")"
+            info_parts.append(ch)
+        if ap_info.get("txpower"):
+            info_parts.append(f"TX {ap_info['txpower']}")
+        if ap_info.get("mac"):
+            info_parts.append(f"MAC {ap_info['mac']}")
+        if info_parts:
+            print(f"{bold}AP Details:{reset} {' | '.join(info_parts)}")
+
+        print(f"{bold}Connected Clients ({len(clients)}):{reset}")
+        if not clients:
+            print(f"  {dim}(none){reset}")
+        else:
+            for idx, c in enumerate(clients, 1):
+                label = c["ip"] or c["mac"]
+                if c.get("hostname"):
+                    label = f"{c['hostname']} ({label})"
+                print(f"  {cyan}{idx}.{reset} {bold}{label}{reset} {dim}[{c['mac']}]{reset}")
+                metrics: list[str] = []
+                if c.get("signal_dbm") is not None:
+                    metrics.append(f"Signal {c['signal_dbm']} dBm")
+                if c.get("tx_bitrate"):
+                    metrics.append(f"TX {c['tx_bitrate']}")
+                if c.get("rx_bitrate"):
+                    metrics.append(f"RX {c['rx_bitrate']}")
+                if c.get("rx_bytes") is not None or c.get("tx_bytes") is not None:
+                    metrics.append(
+                        f"Traffic RX {_format_bytes(c.get('rx_bytes'))} / TX {_format_bytes(c.get('tx_bytes'))}"
+                    )
+                if c.get("connected_seconds") is not None:
+                    metrics.append(f"Up {_format_duration(c['connected_seconds'])}")
+                if metrics:
+                    print(f"     {' | '.join(metrics)}")
 
     res = run_cmd(["nmcli", "dev", "status"], check=False)
     if res.returncode == 0:

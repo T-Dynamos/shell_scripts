@@ -267,10 +267,18 @@ def render_math_to_image(
     fg_color: str = "black",
     bg_color: str = "white",
     is_transparent: bool = False,
-    pad_px: int = 16,
+    pad_px: int | tuple[int, int, int, int] = 16,
     fontset: str = "cm",
 ) -> None:
     """Render one or more lines of LaTeX math into a cropped, padded image (PNG, SVG, etc.)."""
+    if isinstance(pad_px, int):
+        pad_top = pad_right = pad_bottom = pad_left = pad_px
+    else:
+        pad_top, pad_right, pad_bottom, pad_left = pad_px
+
+    if min(pad_top, pad_right, pad_bottom, pad_left) < 0:
+        raise ValueError("Padding values must be non-negative.")
+
     plt.rcParams.update({
         "mathtext.fontset": fontset,
         "font.family": "serif",
@@ -299,9 +307,13 @@ def render_math_to_image(
     content_width_pt = max(w for _, w, _, _ in parsed)
     content_height_pt = sum(h for _, _, h, _ in parsed) + (len(parsed) - 1) * line_gap_pt
 
-    pad_in = pad_px / dpi
-    fig_w = (content_width_pt / 72.0) + 2 * pad_in
-    fig_h = (content_height_pt / 72.0) + 2 * pad_in
+    pad_top_in = pad_top / dpi
+    pad_right_in = pad_right / dpi
+    pad_bottom_in = pad_bottom / dpi
+    pad_left_in = pad_left / dpi
+
+    fig_w = (content_width_pt / 72.0) + pad_left_in + pad_right_in
+    fig_h = (content_height_pt / 72.0) + pad_top_in + pad_bottom_in
 
     fig = figure.Figure(figsize=(fig_w, fig_h), dpi=dpi)
 
@@ -315,9 +327,9 @@ def render_math_to_image(
     cur_y_pt = content_height_pt
     for math_str, w, h, d in parsed:
         cur_y_pt -= h
-        baseline_in = pad_in + (cur_y_pt + d) / 72.0
+        baseline_in = pad_bottom_in + (cur_y_pt + d) / 72.0
         # Horizontally center the expression
-        x_in = pad_in + (content_width_pt - w) / (2.0 * 72.0)
+        x_in = pad_left_in + (content_width_pt - w) / (2.0 * 72.0)
 
         fig.text(
             x_in / fig_w,
@@ -597,7 +609,50 @@ def build_parser() -> argparse.ArgumentParser:
         "--pad",
         type=int,
         default=16,
-        help="Padding around formula in pixels (default: 16).",
+        metavar="PX",
+        help="Uniform padding around formula in pixels (default: 16).",
+    )
+    parser.add_argument(
+        "--pad-x",
+        type=int,
+        default=None,
+        metavar="PX",
+        help="Horizontal padding (left and right) in pixels.",
+    )
+    parser.add_argument(
+        "--pad-y",
+        type=int,
+        default=None,
+        metavar="PX",
+        help="Vertical padding (top and bottom) in pixels.",
+    )
+    parser.add_argument(
+        "--pad-top",
+        type=int,
+        default=None,
+        metavar="PX",
+        help="Top padding in pixels.",
+    )
+    parser.add_argument(
+        "--pad-right",
+        type=int,
+        default=None,
+        metavar="PX",
+        help="Right padding in pixels.",
+    )
+    parser.add_argument(
+        "--pad-bottom",
+        type=int,
+        default=None,
+        metavar="PX",
+        help="Bottom padding in pixels.",
+    )
+    parser.add_argument(
+        "--pad-left",
+        type=int,
+        default=None,
+        metavar="PX",
+        help="Left padding in pixels.",
     )
     parser.add_argument(
         "--font",
@@ -722,6 +777,11 @@ def main() -> int:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = os.path.join(tempfile.gettempdir(), f"math_{timestamp}.png")
 
+    pad_top = args.pad_top if args.pad_top is not None else (args.pad_y if args.pad_y is not None else args.pad)
+    pad_right = args.pad_right if args.pad_right is not None else (args.pad_x if args.pad_x is not None else args.pad)
+    pad_bottom = args.pad_bottom if args.pad_bottom is not None else (args.pad_y if args.pad_y is not None else args.pad)
+    pad_left = args.pad_left if args.pad_left is not None else (args.pad_x if args.pad_x is not None else args.pad)
+
     # Render image
     try:
         render_math_to_image(
@@ -732,7 +792,7 @@ def main() -> int:
             fg_color=fg_color,
             bg_color=bg_color,
             is_transparent=is_transparent,
-            pad_px=args.pad,
+            pad_px=(pad_top, pad_right, pad_bottom, pad_left),
             fontset=args.font,
         )
     except Exception as e:
