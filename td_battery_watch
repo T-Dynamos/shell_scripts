@@ -127,6 +127,7 @@ def get_snapshot(bat_dir: Path, factor: float = 80 * 0.998) -> dict:
         "unit": unit,
         "current_ma": round(current_ma, 2),
         "power_w": round(power_w, 2) if power_w is not None else None,
+        "voltage_v": round(voltage_uv * 1e-6, 2) if voltage_uv is not None else None,
         "cc_phase_estimate_a": round(cc_est_a, 2),
         "cc_phase_estimate_ma": round(cc_est_ma, 1),
         "cc_diff_ma": round(cc_diff_ma, 1) if cc_diff_ma is not None else None,
@@ -258,6 +259,8 @@ def format_dashboard(data: dict, show_bar: bool = True, use_color: bool = True) 
 
     power_suffix = f" (~{data['power_w']:.2f} W)" if data["power_w"] is not None else ""
     lines.append(f"{bold}Current       :{reset} {data['current_ma']:.2f} mA{power_suffix}")
+    if data.get("voltage_v") is not None:
+        lines.append(f"{bold}Voltage       :{reset} {data['voltage_v']:.2f} V")
 
     # Always indicate CC phase estimate
     if data.get("cc_phase_estimate_a") is not None:
