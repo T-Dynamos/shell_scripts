@@ -52,10 +52,24 @@ def get_snapshot(bat_dir: Path, factor: float = 80 * 0.998) -> dict:
         raise ValueError(f"Unable to read battery levels from {bat_dir}")
 
     voltage_uv = read_int(bat_dir / "voltage_now")
+    voltage_design_uv = read_int(bat_dir / "voltage_min_design")
     status = (read_str(bat_dir / "status") or "Unknown").capitalize()
 
     percent = (charge_now / charge_full) * 100.0
-    current_ma = (current_now / 1000.0) if current_now is not None else 0.0
+
+    # Calculate wattage and current (mA) accounting for mAh (µA) vs mWh (µW)
+    power_w = None
+    if unit == "mAh":
+        current_ma = (current_now / 1000.0) if current_now is not None else 0.0
+        if current_now is not None and voltage_uv is not None:
+            power_w = (current_now * voltage_uv) * 1e-12
+    else:
+        # In mWh mode, current_now holds power_now in µW
+        if current_now is not None:
+            power_w = current_now * 1e-6
+            current_ma = ((current_now / voltage_uv) * 1000.0) if (voltage_uv and voltage_uv > 0) else 0.0
+        else:
+            current_ma = 0.0
 
     # Calculate battery health percentage
     health_pct = None
@@ -63,7 +77,13 @@ def get_snapshot(bat_dir: Path, factor: float = 80 * 0.998) -> dict:
         health_pct = (charge_full / charge_design) * 100.0
 
     # Calculate CC phase charging current estimate: cf (µAh) * factor * 1e-8 => Amperes
-    cc_est_a = charge_full * factor * 1e-8
+    if unit == "mAh":
+        charge_full_uah = float(charge_full)
+    else:
+        ref_voltage_uv = voltage_design_uv or voltage_uv
+        charge_full_uah = (charge_full / (ref_voltage_uv * 1e-6)) if (ref_voltage_uv and ref_voltage_uv > 0) else 0.0
+
+    cc_est_a = charge_full_uah * factor * 1e-8
     cc_est_ma = cc_est_a * 1000.0
 
     cc_diff_ma = None
@@ -74,11 +94,6 @@ def get_snapshot(bat_dir: Path, factor: float = 80 * 0.998) -> dict:
         cc_diff_ma = current_ma - cc_est_ma
         cc_percent_off = (cc_diff_ma / cc_est_ma) * 100.0
         cc_ratio_pct = (current_ma / cc_est_ma) * 100.0
-
-    # Calculate wattage if voltage is available
-    power_w = None
-    if current_now is not None and voltage_uv is not None:
-        power_w = (current_now * voltage_uv) * 1e-12
 
     # Calculate time remaining
     time_label = "Time"
