@@ -29,6 +29,12 @@ SCRIPTS = {
         "example": "td_tmp_clean --dry-run",
         "category": "Maintenance & Cleanup",
     },
+    "td_cache_clean": {
+        "title": "User & System Cache Cleaner",
+        "summary": "Clean pip, uv, thumbnails, go-build, yay/paru, cargo, and npm caches; when run with sudo, also cleans pacman cache and systemd journal logs.",
+        "example": "sudo td_cache_clean --dry-run",
+        "category": "Maintenance & Cleanup",
+    },
     "td_script_info": {
         "title": "Scripts Catalog & Quick Help",
         "summary": "Summarize all td_* scripts with one-line descriptions, categories, and command examples.",
