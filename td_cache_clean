@@ -99,7 +99,9 @@ run_as_target() {
 dir_size() {
     local path="$1"
     if [[ -e "$path" ]]; then
-        du -sh "$path" 2>/dev/null | awk '{print $1}' || echo "0"
+        local out
+        out="$(du -sh "$path" 2>/dev/null || true)"
+        [[ -n "$out" ]] && awk 'NR==1 {print $1}' <<< "$out" || echo "0"
     else
         echo "0"
     fi
