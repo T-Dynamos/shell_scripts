@@ -9,26 +9,28 @@ set -Eeuo pipefail
 
 DRY_RUN=0
 ALL_PACMAN=0
+USER_ONLY=0
 JOURNAL_SIZE="50M"
 
 usage() {
     cat <<EOF
 Usage: td_cache_clean [OPTIONS]
 
-Clean common user caches (pip, uv, thumbnails, go-build, yay/paru, cargo, npm).
-When run as root (via sudo), also cleans pacman package cache and systemd journal logs.
+Clean common user caches (pip, uv, thumbnails, go-build, yay/paru, cargo, npm),
+then automatically elevate with sudo to clean pacman package cache and systemd journal logs.
 
 Options:
   -n, --dry-run          Show what would be cleaned and sizes without deleting anything
-  -a, --all-pacman       Use 'pacman -Scc --noconfirm' to clear all cached packages (root only)
+  -u, --user-only        Clean user caches only (skip sudo prompt for pacman/journal)
+  -a, --all-pacman       Use 'pacman -Scc --noconfirm' to clear all cached packages
       --journal-size SZ  Target max size for journalctl vacuum (default: ${JOURNAL_SIZE})
   -h, --help             Show this help message and exit
 
 Examples:
   td_cache_clean
   td_cache_clean --dry-run
-  sudo td_cache_clean
-  sudo td_cache_clean --all-pacman
+  td_cache_clean --user-only
+  td_cache_clean --all-pacman
 EOF
 }
 
@@ -36,6 +38,10 @@ while (( $# > 0 )); do
     case "$1" in
         -n|--dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        -u|--user-only)
+            USER_ONLY=1
             shift
             ;;
         -a|--all-pacman)
@@ -93,7 +99,7 @@ run_as_target() {
 dir_size() {
     local path="$1"
     if [[ -e "$path" ]]; then
-        du -sh "$path" 2>/dev/null | awk '{print $1}'
+        du -sh "$path" 2>/dev/null | awk '{print $1}' || echo "0"
     else
         echo "0"
     fi
@@ -169,49 +175,60 @@ clean_dir_contents "Cargo cache"      "${TARGET_HOME}/.cargo/registry/cache"
 clean_dir_contents "Cargo src"        "${TARGET_HOME}/.cargo/registry/src"
 clean_dir_contents "npm cache"        "${TARGET_HOME}/.npm/_cacache"
 
-# 4. System caches (when run as root)
-if [[ $EUID -eq 0 ]]; then
+# 4. System caches (auto-elevate with sudo if needed)
+if (( USER_ONLY == 0 )); then
     printf '\n'
-    log "Running as root — cleaning system caches..."
+    HAS_PACMAN=0
+    HAS_JOURNAL=0
+    [[ -d /var/cache/pacman/pkg ]] && HAS_PACMAN=1
+    command -v journalctl >/dev/null 2>&1 && HAS_JOURNAL=1
 
-    # pacman cache
-    if [[ -d /var/cache/pacman/pkg ]]; then
-        PAC_SZ="$(dir_size /var/cache/pacman/pkg)"
-        if (( DRY_RUN == 1 )); then
+    if (( DRY_RUN == 1 )); then
+        log "System caches preview (no sudo required for dry run):"
+        if (( HAS_PACMAN == 1 )); then
+            PAC_SZ="$(dir_size /var/cache/pacman/pkg)"
             if (( ALL_PACMAN == 1 )); then
-                printf '  %s[dry-run]%s Would clear ALL pacman cache (%s) via pacman -Scc\n' "$YELLOW" "$RESET" "$PAC_SZ"
+                printf '  %s[dry-run]%s Would clear ALL pacman cache (%s) via sudo pacman -Scc\n' "$YELLOW" "$RESET" "$PAC_SZ"
             elif command -v paccache >/dev/null 2>&1; then
-                printf '  %s[dry-run]%s Would trim pacman cache (%s) via paccache -rk1\n' "$YELLOW" "$RESET" "$PAC_SZ"
+                printf '  %s[dry-run]%s Would trim pacman cache (%s) via sudo paccache -rk1\n' "$YELLOW" "$RESET" "$PAC_SZ"
             else
-                printf '  %s[dry-run]%s Would clean pacman cache (%s) via pacman -Sc\n' "$YELLOW" "$RESET" "$PAC_SZ"
+                printf '  %s[dry-run]%s Would clean pacman cache (%s) via sudo pacman -Sc\n' "$YELLOW" "$RESET" "$PAC_SZ"
             fi
+        fi
+        if (( HAS_JOURNAL == 1 )); then
+            JRN_SZ="$(journalctl --disk-usage 2>/dev/null | sed -n 's/.*take up \([^ ]*\).*/\1/p')"
+            printf '  %s[dry-run]%s Would vacuum systemd journals (%s) to %s via sudo\n' "$YELLOW" "$RESET" "${JRN_SZ:-unknown}" "$JOURNAL_SIZE"
+        fi
+    elif (( HAS_PACMAN == 1 || HAS_JOURNAL == 1 )); then
+        SUDO_CMD=()
+        if [[ $EUID -ne 0 ]]; then
+            command -v sudo >/dev/null 2>&1 || { warn "sudo not found; skipping system caches."; HAS_PACMAN=0; HAS_JOURNAL=0; }
+            log "Requesting sudo for system caches (pacman & systemd journal)..."
+            SUDO_CMD=(sudo)
         else
+            log "Cleaning system caches..."
+        fi
+
+        if (( HAS_PACMAN == 1 )); then
+            PAC_SZ="$(dir_size /var/cache/pacman/pkg)"
             if (( ALL_PACMAN == 1 )) && command -v pacman >/dev/null 2>&1; then
-                pacman -Scc --noconfirm >/dev/null 2>&1 || true
+                "${SUDO_CMD[@]}" pacman -Scc --noconfirm >/dev/null 2>&1 || true
                 ok "Cleared all pacman cache (was $PAC_SZ)"
             elif command -v paccache >/dev/null 2>&1; then
-                paccache -rk1 >/dev/null 2>&1 || true
+                "${SUDO_CMD[@]}" paccache -rk1 >/dev/null 2>&1 || true
                 ok "Trimmed pacman cache to keep 1 version (was $PAC_SZ)"
             elif command -v pacman >/dev/null 2>&1; then
-                pacman -Sc --noconfirm >/dev/null 2>&1 || true
+                "${SUDO_CMD[@]}" pacman -Sc --noconfirm >/dev/null 2>&1 || true
                 ok "Cleaned unused pacman cache (was $PAC_SZ)"
             fi
         fi
-    fi
 
-    # systemd journal
-    if command -v journalctl >/dev/null 2>&1; then
-        JRN_SZ="$(journalctl --disk-usage 2>/dev/null | sed -n 's/.*take up \([^ ]*\).*/\1/p')"
-        if (( DRY_RUN == 1 )); then
-            printf '  %s[dry-run]%s Would vacuum systemd journals (%s) to %s\n' "$YELLOW" "$RESET" "${JRN_SZ:-unknown}" "$JOURNAL_SIZE"
-        else
-            journalctl --vacuum-size="$JOURNAL_SIZE" >/dev/null 2>&1 || true
+        if (( HAS_JOURNAL == 1 )); then
+            JRN_SZ="$(journalctl --disk-usage 2>/dev/null | sed -n 's/.*take up \([^ ]*\).*/\1/p')"
+            "${SUDO_CMD[@]}" journalctl --vacuum-size="$JOURNAL_SIZE" >/dev/null 2>&1 || true
             ok "Vacuumed systemd journals to $JOURNAL_SIZE (was ${JRN_SZ:-unknown})"
         fi
     fi
-else
-    printf '\n'
-    warn "Run with 'sudo td_cache_clean' to also clean pacman cache and systemd journal logs."
 fi
 
 if (( DRY_RUN == 0 )); then
